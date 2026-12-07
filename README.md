@@ -1,0 +1,198 @@
+# Langfuse for Dopame OS
+
+把 [Langfuse](https://github.com/langfuse/langfuse)（大模型应用可观测平台：调用链、提示词、数据集、评分）
+搬进 Dopame OS。网页与 worker 由同一个应用拉起，它要的 PostgreSQL / ClickHouse / Redis / MinIO
+**四个服务随包带上**，装好就能用，数据全部留在应用数据目录里，不往系统里装任何东西。
+
+## 原项目
+
+- 地址：https://github.com/langfuse/langfuse
+- 版本：`v3.172.0`（`scripts/build.mjs` 里的 `V.langfuse`，取的就是这个标签的发布产物）
+- 许可证：MIT Expat（见根目录 `LICENSE`）。`ee/`、`web/src/ee/`、`worker/src/ee/` 下的内容按
+  `ee/LICENSE` 授权，本应用**不启用**其中任何需要商业授权的功能。
+
+## 改了什么
+
+**没有改动上游源码（零补丁）。** 网页、worker、两套数据库结构都按上游发布的产物原样使用，
+所有适配都在应用层：
+
+| 位置 | 做了什么、为什么 |
+| --- | --- |
+| `acde.config.jsonc` | 应用形态：`framework: "none"` + `entry: "/"`，窗口的每个请求都由应用后端给出，后端再把它们转给 Langfuse 的网页进程。上游靠 docker-compose 编排六个进程，这里换成"一个应用拉起所有进程" |
+| `src/server.ts` | 应用后端：按顺序拉起四个随包服务 → 建库 → 跑两套迁移 → 建 S3 桶 → 拉起网页与 worker；同时给出 `/__test`（测试上报页）、`/__health`、`/__logs`、`/__toolbar.js` |
+| `src/lib/process.ts` | 子进程与端口：服务都是前台进程，端口启动时向系统要空闲的；停应用时按进程组退出，不留孤儿进程 |
+| `src/lib/exec.ts` | 随包程序的执行位与 `soname` 符号链接：跨文件系统搬运会丢执行位，Windows 上解包会丢 `.so` 的符号链接，启动前都补上（否则是 EACCES 与 "cannot open shared object file"） |
+| `src/lib/migrate.ts` | 迁移：和上游 `web/entrypoint.sh` 用同一套工具（prisma CLI 的 `migrate deploy`、golang-migrate 的 `up`），只是把 shell 脚本换成后端直接调命令 |
+| `src/lib/s3.ts` | 首次启动给 MinIO 建 `langfuse` 桶（只用 SigV4 的 PUT Bucket，不值得为它带一整套 AWS SDK） |
+| `src/lib/proxy.ts` | 把窗口的请求转给网页进程（页面、`/_next` 静态资源、`/api` 接口、登录跳转），并在 HTML 里注入一行工具条脚本 |
+| `src/pages/test.ts` | 应用自带的测试上报页，原项目没有（见「新功能」） |
+| `scripts/build.mjs` | 构建：取四个服务的 Linux x86_64 可执行文件、Node 运行时，以及 Langfuse 的 web / worker 发布产物，按上游镜像里的布局装进 `runtime/` |
+
+上游源码没改，所以 `patches/` 是空的；以后要改上游，补丁放这里并在 `scripts/build.mjs` 里 `git apply`
+（见 `patches/README.md`）。
+
+### 为什么取上游镜像里的产物，而不是在本机构建
+
+Langfuse 的 web 是 Next.js standalone，worker 是 tsc 产物，两者都带着 Linux 原生依赖
+（Prisma 查询引擎、libvips、musl 的 node）。在 Windows / macOS 上 `next build` 会把**宿主**的原生
+二进制打进包，装到 Dopame OS 上一跑就崩。上游自己发布的 `linux/amd64` 镜像就是"在 Linux 里编好的那一次"，
+结构也和它的 Dockerfile 一模一样，所以构建脚本直接取镜像里的 `/app`（`scripts/lib/oci.mjs` 从 ghcr.io
+匿名拉层并解开，不需要 Docker）。
+
+### 运行期注入的配置
+
+- `NEXTAUTH_URL=http://acde.local`：页面来源就是窗口的源，登录回调与 CSRF 按这个算
+- `DATABASE_URL` / `CLICKHOUSE_URL` / `REDIS_CONNECTION_STRING` / `LANGFUSE_S3_*_ENDPOINT`：
+  指向本机随机端口上随包启动的四个服务
+- `TELEMETRY_ENABLED=false`：不往 langfuse.com 上报遥测
+- `NEXTAUTH_SECRET` / `SALT` / `ENCRYPTION_KEY` / MinIO 口令 / ClickHouse 口令：首次启动随机生成，
+  存进应用数据目录的 `config.json`（权限 600），之后每次都用这一份（ClickHouse 的口令同时写进
+  它自己的 `config.xml`；留空是不行的，Langfuse 会把空字符串当成"没设置"直接拒启动）
+- `PRISMA_QUERY_ENGINE_LIBRARY` / `PRISMA_SCHEMA_ENGINE_BINARY`：把 Prisma 的引擎指死到
+  `runtime/engines/` 下的两份 musl 产物（运行期跑的是 musl 的 node 装在 glibc 系统上，
+  让它自己按平台猜会猜错）
+
+## 服务
+
+全部**随包带上**，现场不需要装任何东西：
+
+| 服务 | 版本（程序自报） | 怎么跑、怎么连 |
+| --- | --- | --- |
+| PostgreSQL | 17.12（`@embedded-postgres/linux-x64` 的原生包） | 后端直接跑 `postgres` 前台进程，只绑 `127.0.0.1`、端口启动时取空闲的；首次启动 `initdb` 到应用数据目录。ICU 的 `soname` 链接由 `ensureExecutables()` 补 |
+| ClickHouse | 24.8.14.39（官方 static 包） | `clickhouse server --config-file=<数据目录>/clickhouse/config.xml`；HTTP 与 TCP 两个端口都只绑 `127.0.0.1`，`default` 用户的口令是首次启动随机生成的 |
+| Redis | 7.2.11（Alpine 包，musl） | 用随包的 musl 加载器启动，只绑 `127.0.0.1`，不开 AOF/RDB（数据都在 Postgres / ClickHouse 里，缓存丢了不影响正确性） |
+| MinIO | RELEASE.2025-10-15T17-29-55Z（Homebrew 的社区版 bottle） | `minio server <数据目录>/minio --address 127.0.0.1:<空端口>`，控制台关闭；首次启动建 `langfuse` 桶 |
+| Node.js | 24.15.0（上游镜像自带，musl） | 跑网页（`web/server.js`）和 worker（`worker/dist/index.js`），用 `runtime/node/lib/ld-musl-x86_64.so.1` 启动 |
+
+- 网页和 worker 由**同一个应用后端**拉起，关窗口 / 停应用时整个进程组一起退出。
+- 数据目录：`$ACDE_APP_DATA`（Postgres 数据、ClickHouse 数据、MinIO 数据、`config.json`、`logs/`），
+  不往安装目录写任何东西。
+- 首次启动要初始化（`initdb` + 391 份 PostgreSQL 迁移 + 34 份 ClickHouse 迁移），
+  在开发机（4 核）上约 40 秒到 1 分钟；之后是秒级。启动进度在窗口上逐条显示，
+  也可以直接看 `/__health` 或 `/__logs`。
+
+## 怎么构建、怎么装
+
+```bash
+node scripts/build.mjs     # 把 runtime/ 拉齐（四个服务 + node + web + worker），约 2.4 GB
+acdev build                # 打包成 .acde/
+acdev install              # 装进 Dopame OS
+```
+
+`framework` 是 `"none"`（原因见下一节），所以 acdev **不会**替我们跑构建脚本：打包前必须先
+`node scripts/build.mjs`。`.github/workflows/check.yml` 就是按这个顺序跑的。
+
+为什么是 `framework: "none"`：`script` / `next` 两条路都会在**构建机**上跑框架构建并把产物当静态站点，
+而这个应用的页面来自后端（后端要按启动进度决定给什么），并且 web 的产物不能在非 Linux 上现编。
+
+## 核心功能怎么验
+
+1. **注册登录并建项目，拿到密钥**
+   打开应用 → 启动进度页变成 Langfuse → `Sign up` 填邮箱 / 姓名 / 密码（至少 8 位）→ 建 Organization
+   （随便起名）→ 建 Project → 左边 `Settings → Project → API Keys`，能看到 `pk-lf-…` / `sk-lf-…`。
+2. **从测试页上报一条调用链，界面里出现**
+   点右下角工具条的「测试上报」→ 填上刚拿到的 Public Key / Secret Key → 「上报一条调用链」→
+   页面显示 `HTTP 207 · 已上报` 和 trace id → 点「← 回到 Langfuse」→ 左边 `Tracing → Traces`，
+   最上面就是刚上报的那条（名字默认 `acde-smoke-test`），点开能看到里面的 generation 与输入输出
+   （走的是公开接口 `/api/public/ingestion`，和 SDK 同一条路）。
+3. **新建提示词并发布第二个版本**
+   `Prompts → New prompt` → 名字 `welcome`、类型 Text、内容随便写 → Create → 打开 `welcome` →
+   `New version` → 改内容 → Save：版本号变成 2，`Versions` 下拉里能选 v1 / v2。
+4. **建数据集并给一条追踪打分**
+   `Datasets → New dataset` → 名字 `dopame-dataset` → Create → 加一条 dataset item（input / output 随便填）→
+   回到 `Tracing → Traces` 打开第 2 步那条 trace → 右上 `Annotate`（或 `Add score`）→ 名字 `quality`、
+   值 `0.9` → Save：trace 的 Scores 里出现这条打分。
+
+## 新功能
+
+1. **测试上报页**（`src/pages/test.ts`，右下角工具条的「测试上报」）
+   原项目的 Quickstart 只给代码片段，没有能在应用里直接点的页面。这一页填上 Key 就能按公开接口
+   上报一条 trace + 一个 generation（可选带一个评分），并显示 HTTP 状态、trace id 和服务端回应，
+   用来验证"上报 → 界面里出现"。清空按钮会清掉本机存的 Key。
+2. **运行状态页与日志入口**（`src/pages/status.ts`、`src/server.ts` 的 `/__logs`）
+   首次启动要初始化数据库，原项目是命令行等日志。这里把每一步（启动 PostgreSQL、跑迁移、启动网页…）
+   逐条显示在窗口上，失败时把错误原文和最后几行日志摆在页面上；`/__logs` 能一次看到四个服务 +
+   web + worker 的日志尾巴，不用去翻应用数据目录。
+
+## 总管
+
+- **总管能调用**：`acde.config.jsonc` 里声明了三条 `actions`，处理函数在 `src/pages/toolbar.ts`
+  里注册（注入到每个页面，用 Langfuse 自己的公开接口干活）：
+  - `get_status`：读 `/__health`，返回 `state`（starting/ready/error）、当前阶段、四个服务与网页的端口
+  - `report_trace`：按给的 Key 上报一条 trace + generation，可选带一个数值评分，返回 trace id
+  - `open_test_page`：在窗口里打开测试上报页
+- **总管能操作**：测试上报页是原生表单（`label` 关联、`button`、`select`、`role="status"` 的结果区）；
+  Langfuse 本体是 Radix UI，按钮 / 输入框 / 列表都有可读名字与 role。
+
+## AI 工具
+
+- 代码、构建脚本、README 由 WorkBuddy（Claude）辅助完成；迁移方案、随包程序的排错在 Dopame OS
+  客户机里实测出来的（见「验证记录」）。
+
+## 验证记录
+
+验证环境：`acdev 1.2.3-ces.2` + Dopame OS 客户机（`Dopame 7.3.5-1-ackernel`，x86_64，4 核 / 8 GB，
+QEMU 11.1 + WHPX）。这一步是必须的：随包的全是 **Linux x86_64** 程序，Windows 开发机上只能构建、不能运行。
+
+验证方式：把打好的包整棵推到客户机，用包里自带的 musl 加载器起后端（`scripts/dev/serve-http.mjs`
+干的就是 acdev 运行时干的事：把窗口的请求交给后端的 `fetch`），再用 `curl` 把四条核心功能从头走一遍
+（`scripts/dev/e2e-all.sh`）。这一轮是**空数据目录**开始的，所以首次安装的初始化也一起验了。
+
+| 检查 | 实测结果 |
+| --- | --- |
+| 四个随包程序能不能执行 | `postgres --version` → 17.12；`clickhouse --version` → 24.8.14.39；`redis-server --version` → 7.2.11；`minio --version` → RELEASE.2025-10-15T17-29-55Z（AGPLv3）；`bin/migrate -version` → dev；`node -v` → v24.15.0 |
+| 四个服务能不能起来 | PostgreSQL / ClickHouse / Redis / MinIO 依次就绪，都只监听 `127.0.0.1` 上的随机端口 |
+| 全新安装首次启动 | **42 秒**到 `ready`（`initdb` + 391 份 PostgreSQL 迁移 + 34 份 ClickHouse 迁移 + 建 S3 桶 + 网页 + worker）；第二次起 8 秒 |
+| 网页 | `/` → 200，HTML 里注入了 `/__toolbar.js`；`/api/public/health?failIfDatabaseUnavailable=true` → `{"status":"OK","version":"3.172.0"}` |
+| ① 注册 / 登录 / 建项目 / 拿密钥 | `signup` → 200 `{"message":"User created"}`；`login` → 200（NextAuth session 里有 user id）；`organizations.create` → `role: OWNER`；`projects.create` → 项目 id；`projectApiKeys.create` → `pk-lf-3c833451-…` / `sk-lf-40ab8d61-…`（42 字符） |
+| ② 上报调用链并查得到 | `/api/public/ingestion` → **207**，`successes` 2 条（trace + generation）；`/api/public/traces` 第 2 次轮询命中（每 3 秒一次），返回里 `input:你好 / output:世界 / tags:[dopame]` |
+| ③ 提示词两个版本 | `POST /api/public/v2/prompts` 两次 → 201，`version:1` 与 `version:2`；`?version=1` 取回 v1 原文，不带版本参数取回 v2 |
+| ④ 数据集 + 打分 | `POST /api/public/v2/datasets` → 200（`dopame-dataset`）；`POST /api/public/dataset-items` → 200；`POST /api/public/scores` → 200；`GET /api/public/scores?name=quality` 命中 `value:0.9, traceId:e2e-trace-171642`；`GET /api/public/dataset-items?datasetName=dopame-dataset` 命中 1 条 |
+| 打包 | `node scripts/build.mjs` → `runtime/` 2286 MB；`acdev build` 首次 529 秒（几乎全花在搬 runtime），之后增量 1 秒 |
+
+### 在客户机里实测出来的几个坑（都已修）
+
+这些问题在 Windows 开发机上看不出来，只有把包装到 Dopame OS 上跑才会现形：
+
+1. **Set-Cookie 多条会被折成一行**：代理用 `for...of upstream.headers` 搬响应头时，多条 `Set-Cookie`
+   会被合并成逗号分隔的一行，客户端只认第一条。NextAuth 登录一次要下 `csrf-token` 和 `callback-url`
+   两个 cookie，丢了就反复登不上（表现为 `signin?csrf=true`）。改成 `headers.getSetCookie()` 逐条搬。
+2. **代理不能流式转发请求体**：上游（Next）在 401/404 时会先回响应再关连接，边写边转发会让
+   `fetch` 直接抛 `fetch failed`，外面看到的是 502 而不是真正的 401。改成先读完请求体（回环上
+   不值得省这点内存）再转发，并重算 `content-length`。
+3. **ClickHouse 的密码不能留空**：Langfuse 读环境变量时把空字符串当成"没设置"，
+   `CLICKHOUSE_PASSWORD=""` 会让网页起不来（`ZodError: expected string, received undefined`）。
+   现在首次启动生成随机密码写进 `config.json`，同时写进 ClickHouse 自己的 `config.xml`。
+4. **Prisma 的 schema-engine 是 musl 程序**：它的 ELF 解释器是 `/lib/ld-musl-x86_64.so.1`，
+   glibc 的 Dopame OS 上没有这个文件，直接 spawn 就是 ENOENT。现在在数据目录里生成一个 sh 包装，
+   用包里的 musl 加载器把它跑起来（`PRISMA_SCHEMA_ENGINE_BINARY` 指向这个包装）。
+5. **强杀之后 `postmaster.pid` 会让下一次启动失败**：启动前检查里面那个 pid 还在不在，
+   不在就清掉（顺带解决了"崩溃一次就再也起不来"）。
+6. **BSdtar 打的 tar 会把符号链接弄坏**：Windows 自带的 `tar.exe` 给别人打出来的链接带着
+   `LIBARCHIVE.symlinktype` 扩展头，客户机的 GNU tar 不认，pnpm 那几千个链接整片消失
+   （`Cannot find module '@next/env'`）。开发用的推包脚本因此改用 GNU tar —— 这一条只影响
+   `scripts/dev/` 下的验证工具，不影响交付物。
+
+
+## 已知问题
+
+- **包很大**（`runtime/` 约 2.2 GB）：worker 的 `node_modules` 903 MB、ClickHouse 单文件 487 MB、
+  Langfuse 的 web 产物 442 MB、MinIO 110 MB、Node 运行时 129 MB、Prisma CLI 118 MB。这是"四个服务 +
+  网页 + worker 都随包"的直接代价，`acdev build` 会据此打一条 `backend is 2286 MB` 的警告。
+- **首次启动 40 秒–1 分钟**（`initdb` + 391 份 Postgres 迁移 + 34 份 ClickHouse 迁移），期间窗口显示进度；
+  之后启动是秒级（实测 42 秒 / 8 秒）。
+- **MinIO 只能从 Homebrew 的 bottle 取**：MinIO 从 2026 年起只发商业版（AIStor），`dl.min.io` 上的社区版
+  二进制全部 410，而 AIStor 不带 license 会拒绝所有 S3 请求（实测 `403 AccessDenied. No license is installed`）。
+  构建脚本因此读 Homebrew 的 formula，从 ghcr.io 取社区版 bottle。这条链路慢（本次实测约 15 KB/s），
+  冷启动构建请留足时间。
+- **不传 AVX2 的宿主上跑不动**：Dopame 内核要求 x86-64-v3。开发机是 Windows 10 + WHPX，客户机
+  拿不到 AVX2（`acdev vm start` 直接拒绝），所以本次验证是手工起 QEMU、用串口登录客户机做的；
+  `acdev vm provision/push` 那套流程没有走通。顺带一个发现：这个 CPU 下 **Dragonfly 起不来**
+  （`An attempt to execute an instruction failed`），所以随包的是真 Redis。
+- **媒体直传会被 CSP 拦住**：`LANGFUSE_S3_MEDIA_UPLOAD_*` 指向 `http://127.0.0.1:<随机端口>`，而上游
+  `next.config.mjs` 的 CSP 在**构建时**就固定了允许的 connect-src，里面没有这个端口，
+  所以"在 Dataset 里挂图片/音频"这类浏览器直传会被拦；trace / span / score / prompt / dataset
+  这些核心功能不走这条路径。
+- **没有 e2e 测试**：`acdev test` 需要能跑起这四个服务，只有 Dopame OS 上才成立；本仓库没有带
+  客户机里的自动化用例，验证靠上面那张表和手工步骤。
+- 上游 `ee/`（企业版）目录不在产物里被启用，相关界面按未授权处理。

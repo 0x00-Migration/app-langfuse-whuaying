@@ -21,18 +21,38 @@ env:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # 这个应用要把四个服务的 Linux 可执行文件、Node 运行时、Langfuse 的 web 与 worker
+    # 一起打进包（约 2.4 GB）：冷启动二十几分钟，.cache/ 与 runtime/ 命中后几分钟。
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
       - name: Install acdev
         run: |
           curl -fsSL "$ACDEV_DIST/install.sh" | sh -s -- --version "$ACDEV_VERSION" --no-modify-path
           echo "$HOME/.acdev/bin" >> "$GITHUB_PATH"
       - run: acdev --version
+
+      # 下载的服务二进制、上游镜像层、装好的 runtime/ 都很大，按构建脚本的内容做 key：
+      # 脚本一改就重新拉，没改就复用。
+      - name: Cache downloaded runtimes
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache
+            runtime
+          key: runtime-${{ runner.os }}-${{ hashFiles('scripts/build.mjs', 'scripts/lib/tools.mjs', 'scripts/lib/oci.mjs') }}
+          restore-keys: |
+            runtime-${{ runner.os }}-
+
       - run: bun install --frozen-lockfile
+      # framework 是 "none"：acdev 不会替我们跑构建脚本，所以打包前先自己把 runtime/ 拉齐。
+      - run: node scripts/build.mjs
       - run: acdev check --platform linux
       - run: acdev build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

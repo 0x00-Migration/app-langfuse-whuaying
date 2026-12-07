@@ -1,2 +1,13 @@
 node_modules/
 .acde/
+# acdev 自己的临时产物（构建中断、升级时会留下）
+.acde.next/
+.acde.old-*/
+
+# 构建中间产物（scripts/build.mjs 生成）：上游源码、服务二进制、下载缓存
+.cache/
+runtime/*
+!runtime/.gitkeep
+dist/
+upstream/
+.tmp/

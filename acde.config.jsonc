@@ -1,27 +1,71 @@
 {
   "$schema": "./acde.config.schema.json",
-  // A window app: a plain web page (index.html), with an optional backend in server.ts. System features come from
-  // acde:* modules (import { fs } from 'acde:fs'), granted by capabilities. For editor types write
-  // /// <reference types="@acde/api/app" /> (the app modules; shell modules are only for desktops and their own apps).
+  // 一个窗口应用：窗口的每个页面都由应用后端给出（entry 是 "/"），后端把 Langfuse 网页
+  // 代理过来，同时拉起随包的 PostgreSQL / ClickHouse / Redis / MinIO 和 worker 进程。
+  //
+  // 为什么 framework 是 "none"：Langfuse 的 web/worker 产物是 Linux 上编好的（见 scripts/build.mjs
+  // 里的说明），不能在构建机上现编；而 acdev 的 "script"/"next" 两条路都会在构建机上跑框架构建，
+  // 并把产物当成静态站点。"none" + entry "/" 让 acdev 老老实实把后端当成页面来源。
+  //
+  // 代价是 acdev 不替我们跑任何构建脚本，所以打包前要先跑一次 `npm run build`
+  // （= scripts/build.mjs，把 runtime/ 拉齐），再 `acdev build`。README 里写了这一点，
+  // .github/workflows/check.yml 也是这么跑的。
   "type": "app",
-  "id": "my-app",
-  "label": "My App",
-  // icon: a freedesktop icon name (application-x-executable, accessories-calculator …) or an .svg / .png in the project (like "icon.svg"),
-  // copied into the package at build time.
-  "icon": "application-x-executable",
-  "entry": "index.html",
-  // capabilities: the system features the app uses. "fs": true gives the app's private folder and the folders the user
-  // picks for it; name public places in fs.roots, and declaring one is what gives the app access to it:
-  // "fs": { "roots": ["documents"] }
-  // (desktop, documents, downloads, music, pictures, videos).
+  "id": "langfuse",
+  "label": "Langfuse",
+  "icon": "icon.svg",
+  "framework": "none",
+  // 页面由后端渲染：窗口打开后端的 "/"
+  "entry": "/",
+  "size": [1440, 900],
+  // 总管（系统 agent）能调的三件事。处理函数在页面里注册（src/pages/toolbar.ts，
+  // 注入到每个页面的 /__toolbar.js），用的是 Langfuse 自己的公开接口，和测试上报页同一条路。
+  "actions": [
+    {
+      "name": "get_status",
+      "description": "看 Langfuse 在本机是不是已经跑起来了：返回 state（starting/ready/error）、当前阶段、四个随包服务和网页进程的端口。",
+      "inputSchema": { "type": "object", "properties": {} },
+      "annotations": { "readOnly": true }
+    },
+    {
+      "name": "report_trace",
+      "description": "往本机这个 Langfuse 实例上报一条调用链（trace + 一个 generation），可选带一个数值评分。返回 trace id，可以在界面 Tracing → Traces 里看到。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "publicKey": { "type": "string", "description": "Langfuse 项目的 public key（pk-lf-…）" },
+          "secretKey": { "type": "string", "description": "Langfuse 项目的 secret key（sk-lf-…）" },
+          "name": { "type": "string", "description": "这条 trace 的名字" },
+          "input": { "type": "string", "description": "模型的输入" },
+          "output": { "type": "string", "description": "模型的输出" },
+          "model": { "type": "string", "description": "模型名，默认 gpt-4o-mini" },
+          "score": { "type": "number", "description": "可选：给这条 trace 打一个数值分" }
+        },
+        "required": ["publicKey", "secretKey"]
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "traceId": { "type": "string" },
+          "httpStatus": { "type": "number" }
+        }
+      }
+    },
+    {
+      "name": "open_test_page",
+      "description": "在应用窗口里打开测试上报页（/__test）：填上密钥点一下就能上报一条调用链。",
+      "inputSchema": { "type": "object", "properties": {} }
+    }
+  ],
   "capabilities": {},
-  // optional: capabilities the app can run without; they are not imported statically but taken with
-  // await import('acde:<name>'), which rejects where the platform lacks them.
   "optional": [],
-  // services: desktop services the app uses (import 'acde:<name>'); not the name of a system module.
   "services": [],
-  // requests: the private requests the app accepts (another app calls open('my-app', { kind: '<name>' }));
-  // schemes: the URL schemes whose links it opens (lower case, without the colon).
   "requests": [],
-  "schemes": []
+  "schemes": [],
+  "backend": {
+    "entry": "src/server.ts",
+    // 随包的运行时（node、web、worker、四个服务、迁移工具）由 scripts/build.mjs 放进 runtime/，
+    // acdev build 按原相对路径把它拷进 backend/，运行期用 import.meta.dir 找到它。
+    "files": ["runtime"]
+  }
 }

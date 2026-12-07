@@ -1,10 +1,10 @@
 {
-  "name": "my-app",
+  "name": "app-langfuse-whuaying",
   "private": true,
   "type": "module",
   "scripts": {
+    "build": "node scripts/build.mjs",
     "dev": "acdev dev",
-    "build": "acdev build",
     "check": "acdev check"
   },
   "devDependencies": {
