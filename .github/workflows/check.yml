@@ -38,6 +38,11 @@ jobs:
           echo "$HOME/.acdev/bin" >> "$GITHUB_PATH"
       - run: acdev --version
 
+      # 先跑守卫再装依赖：它只用 node 读几个文件，几秒钟就能拦住"悄悄换依赖 / 换随包程序版本"，
+      # 不用等到二十分钟后才在构建末尾报错。
+      - name: 依赖与随包程序版本守卫
+        run: node scripts/guard-deps.mjs
+
       # 下载的服务二进制、上游镜像层、装好的 runtime/ 都很大，按构建脚本的内容做 key：
       # 脚本一改就重新拉，没改就复用。
       - name: Cache downloaded runtimes

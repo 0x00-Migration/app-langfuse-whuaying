@@ -85,6 +85,20 @@ acdev install              # 装进 Dopame OS
 `framework` 是 `"none"`（原因见下一节），所以 acdev **不会**替我们跑构建脚本：打包前必须先
 `node scripts/build.mjs`。`.github/workflows/check.yml` 就是按这个顺序跑的。
 
+### 不许悄悄换依赖 / 换版本
+
+`node scripts/guard-deps.mjs`（CI 第一步，几秒）会核对四件事：
+
+- `package.json` 没有 `dependencies`，`devDependencies` 只有 `@acde/api`（`file:./.acde-sdk`），
+  版本里不许出现 `^` / `~` / `*` / `latest`，包管理器钉成 `bun@x.y.z`；
+- `scripts/build.mjs` 里 `const V` 的十个 pin（Langfuse、Node、ClickHouse、PostgreSQL、Alpine、
+  Redis、pnpm、MinIO 及其 bottle 地址与 sha256）与 `scripts/pinned-versions.json` 快照一一对应；
+- CI 的 `ACDEV_VERSION` 是精确版本、`bun install` 带 `--frozen-lockfile`；
+- 仓库里没有把 `runtime/`、`.acde/` 的产物提交进来。
+
+真要升级，必须同时 `node scripts/guard-deps.mjs --update` 并在 README 里写清为什么 ——
+这样版本变动在 diff 里就藏不住（快照文件会跟着变），也不会出现"本地能跑、CI 打出来的包是另一版"。
+
 为什么是 `framework: "none"`：`script` / `next` 两条路都会在**构建机**上跑框架构建并把产物当静态站点，
 而这个应用的页面来自后端（后端要按启动进度决定给什么），并且 web 的产物不能在非 Linux 上现编。
 

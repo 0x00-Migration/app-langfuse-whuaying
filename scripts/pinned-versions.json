@@ -1,0 +1,12 @@
+{
+  "langfuse": "3.172.0",
+  "node": "24.11.1",
+  "clickhouse": "24.8.14.39",
+  "postgres": "17.12.0-beta.19",
+  "alpine": "v3.21",
+  "redis": "7.2.11-r0",
+  "pnpm": "10.33.0",
+  "minio": "RELEASE.2025-10-15T17-29-55Z",
+  "minioBottle": "https://ghcr.io/v2/homebrew/core/minio/blobs/sha256:a36e522f309bb9a9c4487133ccab4c1b8c62b1f31f5afb177f090ea3e3eb78e5",
+  "minioSha256": "a36e522f309bb9a9c4487133ccab4c1b8c62b1f31f5afb177f090ea3e3eb78e5"
+}
