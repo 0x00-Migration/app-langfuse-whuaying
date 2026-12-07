@@ -27,18 +27,26 @@ export function run(command, args, opts = {}) {
   return result.stdout ?? '';
 }
 
-/** 下载到 dest，已经存在且大小一致就跳过。curl 优先（会走系统代理），没有就用 fetch。 */
-export async function download(url, dest, { headers = {}, retries = 3 } = {}) {
-  if (existsSync(dest) && size(dest) > 0) return dest;
+/**
+ * 下载到 dest，已经存在且够大就跳过。curl 优先（会走系统代理、能断点续传），没有就用 fetch。
+ *
+ * 为什么要续传：MinIO 的 bottle 在 ghcr 上，慢链路上经常下到一半连接被掐（undici 直接报
+ * "terminated"，CI 上就是一句 exit code 1，看不出原因）。curl 带着 `.part` 续传，断几次也能下完。
+ */
+export async function download(url, dest, { headers = {}, retries = 4, minBytes = 0 } = {}) {
+  if (existsSync(dest) && size(dest) >= minBytes && size(dest) > 0) return dest;
   ensureDir(dirname(dest));
   const tmp = `${dest}.part`;
 
   const hasCurl = spawnSync('curl', ['--version'], { stdio: 'ignore' }).status === 0;
   let lastError;
   for (let attempt = 1; attempt <= retries; attempt += 1) {
+    const before = size(tmp);
     try {
       if (hasCurl) {
-        const args = ['-fsSL', '--retry', '3', '--retry-delay', '2', '-o', tmp, url];
+        const args = ['-fsSL', '--retry', '6', '--retry-delay', '3', '--retry-all-errors', '-o', tmp, url];
+        // 有半截文件就接着下；服务器要是不认（416 之类），下一轮会从头来
+        if (before > 0) args.push('-C', '-');
         for (const [key, value] of Object.entries(headers)) args.push('-H', `${key}: ${value}`);
         run('curl', args, { quiet: true });
       } else {
@@ -46,12 +54,18 @@ export async function download(url, dest, { headers = {}, retries = 3 } = {}) {
         if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
         await pipeline(res.body, createWriteStream(tmp));
       }
+      if (minBytes > 0 && size(tmp) < minBytes) {
+        throw new Error(`只下到 ${size(tmp)} 字节（至少要 ${minBytes}）`);
+      }
       renameSync(tmp, dest);
       return dest;
     } catch (error) {
       lastError = error;
+      // 续传没让文件变大 = 这条链路断了也接不上，丢掉半截文件重来
+      if (size(tmp) <= before && size(tmp) > 0) rmSync(tmp, { force: true });
       if (attempt === retries) break;
-      await new Promise((resolve) => setTimeout(resolve, 1500 * attempt));
+      console.log(`   下载中断（第 ${attempt}/${retries} 次）：${error && error.message ? error.message.split('\n')[0] : error}`);
+      await new Promise((resolve) => setTimeout(resolve, 2000 * attempt));
     }
   }
   throw new Error(`下载 ${url} 失败：${lastError && lastError.message}`);

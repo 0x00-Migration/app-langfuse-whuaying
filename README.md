@@ -183,8 +183,10 @@ QEMU 11.1 + WHPX）。这一步是必须的：随包的全是 **Linux x86_64** �
   之后启动是秒级（实测 42 秒 / 8 秒）。
 - **MinIO 只能从 Homebrew 的 bottle 取**：MinIO 从 2026 年起只发商业版（AIStor），`dl.min.io` 上的社区版
   二进制全部 410，而 AIStor 不带 license 会拒绝所有 S3 请求（实测 `403 AccessDenied. No license is installed`）。
-  构建脚本因此读 Homebrew 的 formula，从 ghcr.io 取社区版 bottle。这条链路慢（本次实测约 15 KB/s），
-  冷启动构建请留足时间。
+  构建脚本因此取 Homebrew 的社区版 bottle：地址写死成 ghcr 上按内容哈希的 blob（`scripts/build.mjs` 的
+  `V.minioBottle` / `V.minioSha256`，下载后校验 sha256），不走 formulae.brew.sh 的 API。
+  这条链路慢（实测几十 KB/s），所以用 `curl` 断点续传 + 8 次重试 —— 早先走 `fetch` 时断一次就
+  抛 `terminated`，在 CI 上表现为一句没有上下文的 exit code 1。冷启动构建请留足时间。
 - **不传 AVX2 的宿主上跑不动**：Dopame 内核要求 x86-64-v3。开发机是 Windows 10 + WHPX，客户机
   拿不到 AVX2（`acdev vm start` 直接拒绝），所以本次验证是手工起 QEMU、用串口登录客户机做的；
   `acdev vm provision/push` 那套流程没有走通。顺带一个发现：这个 CPU 下 **Dragonfly 起不来**

@@ -6,6 +6,7 @@
 //   4. 清掉旧版本留下的 dist/（页面由应用后端给出，不需要静态入口页）。
 // 已经拉过的东西放在 .cache/ 里，重复构建只补缺失的部分（--force 全量重来）。
 import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync, statSync, realpathSync, copyFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -36,6 +37,11 @@ const V = {
   alpine: 'v3.21',
   redis: '7.2.11-r0',
   pnpm: '10.33.0',
+  // MinIO 社区版：Homebrew bottle 的 ghcr blob（按内容哈希，地址永久固定）
+  minio: 'RELEASE.2025-10-15T17-29-55Z',
+  minioBottle:
+    'https://ghcr.io/v2/homebrew/core/minio/blobs/sha256:a36e522f309bb9a9c4487133ccab4c1b8c62b1f31f5afb177f090ea3e3eb78e5',
+  minioSha256: 'a36e522f309bb9a9c4487133ccab4c1b8c62b1f31f5afb177f090ea3e3eb78e5',
 };
 
 const hostPlatform = () => {
@@ -178,19 +184,27 @@ function findMatching(dir, prefix, suffix) {
 async function fetchMinio() {
   head('MinIO');
   const target = join(RUNTIME, 'minio', 'minio');
-  if (existsSync(target)) return console.log('   已有，跳过');
+  if (existsSync(target) && size(target) > 20_000_000) return console.log('   已有，跳过');
 
   // MinIO 从 2026 年起只发商业版（AIStor）：dl.min.io 上的社区版二进制全部 410，商业版不带
-  // license 会拒绝所有 S3 请求。所以这里从 Homebrew 的 bottle 取社区版 —— 那份是 Homebrew 的
-  // 构建机器用上游源码编的，和 dl.min.io 当年发的社区版是同一个东西。
-  const formula = await (await fetch('https://formulae.brew.sh/api/formula/minio.json')).json();
-  const bottle = formula?.bottle?.stable?.files?.['x86_64_linux'];
-  if (!bottle?.url) throw new Error('Homebrew 的 minio formula 里没有 x86_64_linux bottle');
-
+  // license 会拒绝所有 S3 请求（实测 403 AccessDenied）。所以从 Homebrew 的 bottle 取社区版 ——
+  // 那份是 Homebrew 的构建机器用上游源码编的，和 dl.min.io 当年发的社区版是同一个东西。
+  //
+  // bottle 的地址不去查 formulae.brew.sh 的 API：ghcr 的 blob 地址是按内容哈希的，写死就行，
+  // 少一次网络请求，也少一个"构建机访问不到那个 API 就失败"的坑（CI 上就撞到过）。
   const token = await ghcrToken('homebrew/core/minio');
-  const archive = join(CACHE, `minio-bottle-${formula.versions.stable}.tgz`);
-  if (!existsSync(archive) || size(archive) < 1_000_000) {
-    await downloadWithToken(bottle.url, archive, token);
+  const archive = join(CACHE, `minio-bottle-${V.minio}.tgz`);
+  // 走 curl（能断点续传）：这条链路在慢网络上经常断，走 fetch 时断一次就是一句
+  // "terminated"，CI 上表现为莫名其妙的 exit code 1。
+  await download(V.minioBottle, archive, {
+    headers: { authorization: `Bearer ${token}` },
+    retries: 8,
+    minBytes: 20_000_000,
+  });
+
+  const digest = createHash('sha256').update(readFileSync(archive)).digest('hex');
+  if (digest !== V.minioSha256) {
+    throw new Error(`MinIO bottle 校验不通过：${digest}（应为 ${V.minioSha256}）`);
   }
 
   const staging = join(CACHE, 'minio-staging');
@@ -207,7 +221,7 @@ async function fetchMinio() {
   // 我们不是用 brew 装的，直接把它换成系统装载器；长度不够就用 0 补齐（ELF 允许）。
   fixInterpreter(target);
   makeExecutable(target);
-  console.log(`   ${kb(size(target))}（Homebrew bottle，${formula.versions.stable}）`);
+  console.log(`   ${kb(size(target))}（Homebrew bottle，${V.minio}）`);
 }
 
 /** 把 ELF 的解释器换成系统装载器（只做定长替换，不动文件布局）。 */
@@ -230,16 +244,6 @@ async function ghcrToken(repo) {
   const body = await response.json();
   if (!body.token) throw new Error(`拿不到 ${repo} 的拉取 token`);
   return body.token;
-}
-
-/** 带 Authorization 下载（ghcr 的 blob 必须带 token）。 */
-async function downloadWithToken(url, to, token) {
-  ensureDir(dirname(to));
-  const response = await fetch(url, { headers: { authorization: `Bearer ${token}` } });
-  if (!response.ok) throw new Error(`下载 ${url} 失败：HTTP ${response.status}`);
-  const bytes = Buffer.from(await response.arrayBuffer());
-  writeFileSync(to, bytes);
-  console.log(`   ${(bytes.length / 1024 / 1024).toFixed(0)} MB ← ${url.split('/').slice(-1)[0].slice(0, 24)}…`);
 }
 
 async function fetchRedis() {
