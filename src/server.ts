@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, chmodSync
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 
-import { freePort, logDir, sleep, start, stopAll, waitFor } from './lib/process';
+import { freePort, logDir, sleep, start, stopAll, waitFor, type Child } from './lib/process';
 import { createDatabase, migrateClickHouse, migratePostgres, type MigrationOptions } from './lib/migrate';
 import { proxyTo } from './lib/proxy';
 import { ensureBucket } from './lib/s3';
@@ -147,6 +147,35 @@ async function pickPorts(): Promise<Ports> {
   };
 }
 
+// ---------------------------------------------------------------- 进程守护
+
+let shuttingDown = false;
+const MAX_RESTARTS = 3;
+
+/** 网页 / worker 意外退出时自动拉起来（最多 3 次，逐次退避）；再退就停下并说明原因。 */
+function supervise(label: string, launch: () => Child, first: Child): void {
+  let restarts = 0;
+  const watch = (child: Child) => {
+    child.exited.then((code) => {
+      if (shuttingDown) return;
+      restarts += 1;
+      if (restarts > MAX_RESTARTS) {
+        status.state = 'error';
+        status.error = `${label} 连续退出 ${restarts} 次（最后一次退出码 ${code}），已经停止自动重启；日志见 /__logs`;
+        logs.say(`[守护] ${label} 连续退出，停止重启`);
+        return;
+      }
+      const wait = 1500 * restarts;
+      logs.say(`[守护] ${label} 意外退出（退出码 ${code}），${wait / 1000} 秒后第 ${restarts} 次重启`);
+      setTimeout(() => {
+        if (shuttingDown) return;
+        watch(launch());
+      }, wait);
+    });
+  };
+  watch(first);
+}
+
 // ---------------------------------------------------------------- 启动
 
 async function boot(): Promise<void> {
@@ -225,12 +254,14 @@ async function boot(): Promise<void> {
 
   // ---- 网页与 worker ---------------------------------------------------
   progress('启动 Langfuse 网页', '启动 Langfuse 网页…');
-  startNode('web', join(APP, 'web', 'server.js'), ['--keepAliveTimeout', '110000'], {
-    cwd: APP,
-    env: { ...env, PORT: String(ports.web), HOSTNAME: '127.0.0.1', KEEP_ALIVE_TIMEOUT: '110000' },
-    logFile: logs.file('web'),
-    onLine: logs.say,
-  });
+  const launchWeb = () =>
+    startNode('web', join(APP, 'web', 'server.js'), ['--keepAliveTimeout', '110000'], {
+      cwd: APP,
+      env: { ...env, PORT: String(ports.web), HOSTNAME: '127.0.0.1', KEEP_ALIVE_TIMEOUT: '110000' },
+      logFile: logs.file('web'),
+      onLine: logs.say,
+    });
+  const web = launchWeb();
   await waitFor(
     'Langfuse 网页',
     async () => {
@@ -244,12 +275,19 @@ async function boot(): Promise<void> {
   logs.say('  网页已响应');
 
   progress('启动 Langfuse worker', '启动 Langfuse worker…');
-  startNode('worker', join(WORKER, 'dist', 'index.js'), [], {
-    cwd: WORKER,
-    env,
-    logFile: logs.file('worker'),
-    onLine: logs.say,
-  });
+  const launchWorker = () =>
+    startNode('worker', join(WORKER, 'dist', 'index.js'), [], {
+      cwd: WORKER,
+      env,
+      logFile: logs.file('worker'),
+      onLine: logs.say,
+    });
+  const worker = launchWorker();
+
+  // 网页和 worker 都不持有数据（数据在 Postgres / ClickHouse / S3 里），半路退出直接重来就是安全的：
+  // 用户最怕的是"窗口还在、点了没反应"，这里让它自己站起来；连退 3 次才认输并给出日志入口。
+  supervise('Langfuse 网页', launchWeb, web);
+  supervise('Langfuse worker', launchWorker, worker);
 
   await sleep(1200);
   status.state = 'ready';
@@ -425,7 +463,6 @@ export default { fetch: handler };
 
 // ---------------------------------------------------------------- 生命周期
 
-let shuttingDown = false;
 async function shutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
@@ -442,6 +479,8 @@ process.on('SIGINT', () => void shutdown('SIGINT'));
 
 boot().catch(async (error) => {
   const message = error instanceof Error ? error.message : String(error);
+  // 启动中途失败时也要先关掉守护：否则停进程会被当成"意外退出"，守护又在后面把它拉起来
+  shuttingDown = true;
   status.state = 'error';
   status.error = message;
   progress('启动失败', `启动失败：${message}`);

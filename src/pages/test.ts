@@ -122,6 +122,22 @@ export const testPage = `<!doctype html><html lang="zh-CN"><head><meta charset="
     out.innerHTML = html;
   }
 
+  // 上报接口返回 207 只代表"收下了"，真正能查到要等 worker 把事件写进 ClickHouse。
+  // 验收时最容易被这一步骗：切回界面没看见，就以为上报失败了。所以这里等它确实能查到再说完成。
+  async function waitVisible(pk, sk, traceId, ms) {
+    var deadline = Date.now() + (ms || 30000);
+    while (Date.now() < deadline) {
+      await new Promise(function (r) { setTimeout(r, 1500); });
+      try {
+        var res = await fetch('/api/public/traces/' + encodeURIComponent(traceId), {
+          headers: { authorization: 'Basic ' + btoa(pk + ':' + sk) }
+        });
+        if (res.ok) return true;
+      } catch (e) { /* 还没就绪，继续等 */ }
+    }
+    return false;
+  }
+
   $('clear').onclick = function () {
     localStorage.removeItem('acde.langfuse.keys');
     $('pk').value = '';
@@ -186,9 +202,17 @@ export const testPage = `<!doctype html><html lang="zh-CN"><head><meta charset="
       });
       var text = await res.text();
       if (res.ok) {
-        show('ok', 'HTTP ' + res.status + ' · 已上报');
+        show('ok', 'HTTP ' + res.status + ' · 已上报，正在等它入库…');
         traceBox.innerHTML = 'trace id：<code>' + traceId + '</code><div style="margin-top:6px">服务端回应：'
           + text.slice(0, 400) + '</div>';
+        var visible = await waitVisible(pk, sk, traceId);
+        if (visible) {
+          show('ok', 'HTTP ' + res.status + ' · 已上报，并且已经入库');
+          traceBox.insertAdjacentHTML('afterbegin',
+            '<div class="ok" style="margin-bottom:6px">现在回到「Tracing → Traces」就能看到这一条（最上面）。</div>');
+        } else {
+          show('ok', 'HTTP ' + res.status + ' · 已上报（还没查到，稍等十几秒再刷新 Traces）');
+        }
       } else {
         show('err', 'HTTP ' + res.status);
         traceBox.innerHTML = '<div>' + text.slice(0, 600) + '</div>';

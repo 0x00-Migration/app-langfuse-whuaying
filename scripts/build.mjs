@@ -5,7 +5,7 @@
 //      acdev 再把 runtime/ 随包带走（acde.config.jsonc 的 backend.files）；
 //   4. 清掉旧版本留下的 dist/（页面由应用后端给出，不需要静态入口页）。
 // 已经拉过的东西放在 .cache/ 里，重复构建只补缺失的部分（--force 全量重来）。
-import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync, statSync, realpathSync, copyFileSync } from 'node:fs';
+import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync, statSync, realpathSync, copyFileSync, chmodSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -216,11 +216,12 @@ async function fetchMinio() {
   if (!binary) throw new Error('bottle 里找不到 minio 可执行文件');
   ensureDir(dirname(target));
   cpSync(binary, target);
+  // bottle 里的文件是 0555（只读 + 可执行），先放开写权限，不然下面改解释器会 EACCES
+  makeExecutable(target);
   // Homebrew 的 Linux bottle 把 ELF 解释器改成了占位符（安装时由 brew 替换成它自己的装载器）：
   //   interpreter @@HOMEBREW_PREFIX@@/lib/ld.so
   // 我们不是用 brew 装的，直接把它换成系统装载器；长度不够就用 0 补齐（ELF 允许）。
   fixInterpreter(target);
-  makeExecutable(target);
   console.log(`   ${kb(size(target))}（Homebrew bottle，${V.minio}）`);
 }
 
@@ -234,6 +235,11 @@ function fixInterpreter(file) {
   const patch = Buffer.alloc(from.length, 0);
   Buffer.from(to).copy(patch, 0);
   patch.copy(bytes, at);
+  try {
+    chmodSync(file, 0o755); // 从包里解出来的文件可能是只读的
+  } catch {
+    /* 改不动权限就算了，下面的写入会自己报错 */
+  }
   writeFileSync(file, bytes);
   console.log(`   解释器 ${from} → ${to}`);
 }

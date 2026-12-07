@@ -64,12 +64,15 @@ Langfuse 的 web 是 Next.js standalone，worker 是 tsc 产物，两者都带�
 | MinIO | RELEASE.2025-10-15T17-29-55Z（Homebrew 的社区版 bottle） | `minio server <数据目录>/minio --address 127.0.0.1:<空端口>`，控制台关闭；首次启动建 `langfuse` 桶 |
 | Node.js | 24.15.0（上游镜像自带，musl） | 跑网页（`web/server.js`）和 worker（`worker/dist/index.js`），用 `runtime/node/lib/ld-musl-x86_64.so.1` 启动 |
 
-- 网页和 worker 由**同一个应用后端**拉起，关窗口 / 停应用时整个进程组一起退出。
+- 网页和 worker 由**同一个应用后端**拉起，关窗口 / 停应用时整个进程组一起退出；
+  它们半路意外退出时后端会自己把它们拉起来（最多 3 次，见「新功能」第 3 条）。
 - 数据目录：`$ACDE_APP_DATA`（Postgres 数据、ClickHouse 数据、MinIO 数据、`config.json`、`logs/`），
   不往安装目录写任何东西。
 - 首次启动要初始化（`initdb` + 391 份 PostgreSQL 迁移 + 34 份 ClickHouse 迁移），
-  在开发机（4 核）上约 40 秒到 1 分钟；之后是秒级。启动进度在窗口上逐条显示，
+  硬件加速的客户机上约 40 秒到 1 分钟，之后是秒级；纯软件模拟（TCG）的客户机慢一个数量级，
+  实测 396 秒 / 352 秒（见「验证记录」）。启动进度在窗口上逐条显示，
   也可以直接看 `/__health` 或 `/__logs`。
+- 随包的第三方程序与各自许可证见 `THIRD-PARTY-NOTICES.md`。
 
 ## 怎么构建、怎么装
 
@@ -92,9 +95,10 @@ acdev install              # 装进 Dopame OS
    （随便起名）→ 建 Project → 左边 `Settings → Project → API Keys`，能看到 `pk-lf-…` / `sk-lf-…`。
 2. **从测试页上报一条调用链，界面里出现**
    点右下角工具条的「测试上报」→ 填上刚拿到的 Public Key / Secret Key → 「上报一条调用链」→
-   页面显示 `HTTP 207 · 已上报` 和 trace id → 点「← 回到 Langfuse」→ 左边 `Tracing → Traces`，
-   最上面就是刚上报的那条（名字默认 `acde-smoke-test`），点开能看到里面的 generation 与输入输出
-   （走的是公开接口 `/api/public/ingestion`，和 SDK 同一条路）。
+   先显示 `HTTP 207 · 已上报，正在等它入库…`，几秒后变成 `HTTP 207 · 已上报，并且已经入库` →
+   点「← 回到 Langfuse」→ 左边 `Tracing → Traces`，最上面就是刚上报的那条（名字默认
+   `acde-smoke-test`），点开能看到里面的 generation 与输入输出（走的是公开接口
+   `/api/public/ingestion`，和 SDK 同一条路；入库确认读的是 `/api/public/traces/<id>`）。
 3. **新建提示词并发布第二个版本**
    `Prompts → New prompt` → 名字 `welcome`、类型 Text、内容随便写 → Create → 打开 `welcome` →
    `New version` → 改内容 → Save：版本号变成 2，`Versions` 下拉里能选 v1 / v2。
@@ -108,11 +112,18 @@ acdev install              # 装进 Dopame OS
 1. **测试上报页**（`src/pages/test.ts`，右下角工具条的「测试上报」）
    原项目的 Quickstart 只给代码片段，没有能在应用里直接点的页面。这一页填上 Key 就能按公开接口
    上报一条 trace + 一个 generation（可选带一个评分），并显示 HTTP 状态、trace id 和服务端回应，
-   用来验证"上报 → 界面里出现"。清空按钮会清掉本机存的 Key。
+   用来验证"上报 → 界面里出现"。上报成功后会继续用公开接口轮询这条 trace（最多 30 秒），
+   确认它**真的入库**了才显示"已经入库"——因为 `207` 只代表收下了，worker 还没写进 ClickHouse 时
+   切回界面是看不到的，这一点最容易被当成失败。清空按钮会清掉本机存的 Key。
 2. **运行状态页与日志入口**（`src/pages/status.ts`、`src/server.ts` 的 `/__logs`）
    首次启动要初始化数据库，原项目是命令行等日志。这里把每一步（启动 PostgreSQL、跑迁移、启动网页…）
    逐条显示在窗口上，失败时把错误原文和最后几行日志摆在页面上；`/__logs` 能一次看到四个服务 +
    web + worker 的日志尾巴，不用去翻应用数据目录。
+3. **网页与 worker 的进程守护**（`src/server.ts` 的 `supervise()`）
+   这两个进程不持有数据（数据在 Postgres / ClickHouse / S3 里），所以半路退出重启是安全的。
+   后端盯着它们的退出：意外退出就按 1.5 秒、3 秒、4.5 秒退避重启，最多 3 次；再退才把状态置为
+   `error` 并在页面上说明"连续退出、已停止自动重启、日志见 `/__logs`"。
+   实测把这个网页进程 `kill -9` 之后，应用自己把它拉回来了（`/` 重新 200），不用重开窗口。
 
 ## 总管
 
@@ -126,29 +137,46 @@ acdev install              # 装进 Dopame OS
 
 ## AI 工具
 
-- 代码、构建脚本、README 由 WorkBuddy（Claude）辅助完成；迁移方案、随包程序的排错在 Dopame OS
-  客户机里实测出来的（见「验证记录」）。
+- 迁移、构建脚本与首版 README 由 WorkBuddy（Claude）完成；2026-12-07 的复核、进程守护、
+  测试页入库确认、e2e 判定化与第三方许可证清单由豆包（Doubao）接力补上。
+- 随包程序的排错全部在 Dopame OS 客户机里实测出来的（见「验证记录」），没有凭文档猜的部分。
 
 ## 验证记录
 
-验证环境：`acdev 1.2.3-ces.2` + Dopame OS 客户机（`Dopame 7.3.5-1-ackernel`，x86_64，4 核 / 8 GB，
-QEMU 11.1 + WHPX）。这一步是必须的：随包的全是 **Linux x86_64** 程序，Windows 开发机上只能构建、不能运行。
+验证环境：`acdev 1.2.3-ces.2` + Dopame OS 客户机（`Dopame 7.3.5-1-ackernel`，x86_64，4 核 / 8 GB）。
+这一步是必须的：随包的全是 **Linux x86_64** 程序，Windows 开发机上只能构建、不能运行。
+
+本轮（2026-12-07）复核用的是 QEMU 11.1 **纯软件模拟（TCG）**：这台开发机的 WHPX 拿不到 AVX2，
+`acdev vm start` 直接拒绝，所以延续了手工起 QEMU + 串口/QGA 登录客户机的做法。代价是 CPU 密集的
+操作慢 5–10 倍，所以下表的启动耗时按环境分开写，别把它当成应用自身的性能。
 
 验证方式：把打好的包整棵推到客户机，用包里自带的 musl 加载器起后端（`scripts/dev/serve-http.mjs`
-干的就是 acdev 运行时干的事：把窗口的请求交给后端的 `fetch`），再用 `curl` 把四条核心功能从头走一遍
-（`scripts/dev/e2e-all.sh`）。这一轮是**空数据目录**开始的，所以首次安装的初始化也一起验了。
+干的就是 acdev 运行时干的事：把窗口的请求交给后端的 `fetch`），再用 `scripts/dev/e2e-all.sh`
+把四条核心功能从头走一遍。这个脚本现在**自己判定**：每项打 PASS/FAIL，全过退出码 0，
+有一项不过退出码 1（可以直接进 CI，也可以当验收现场的自检）。
 
-| 检查 | 实测结果 |
+| 检查 | 实测结果（2026-12-07，QEMU TCG） |
 | --- | --- |
 | 四个随包程序能不能执行 | `postgres --version` → 17.12；`clickhouse --version` → 24.8.14.39；`redis-server --version` → 7.2.11；`minio --version` → RELEASE.2025-10-15T17-29-55Z（AGPLv3）；`bin/migrate -version` → dev；`node -v` → v24.15.0 |
 | 四个服务能不能起来 | PostgreSQL / ClickHouse / Redis / MinIO 依次就绪，都只监听 `127.0.0.1` 上的随机端口 |
-| 全新安装首次启动 | **42 秒**到 `ready`（`initdb` + 391 份 PostgreSQL 迁移 + 34 份 ClickHouse 迁移 + 建 S3 桶 + 网页 + worker）；第二次起 8 秒 |
+| 全新安装首次启动 | **396 秒**到 `ready`（`initdb` + 391 份 PostgreSQL 迁移 + 34 份 ClickHouse 迁移 + 建 S3 桶 + 网页 + worker）；同一数据目录第二次 **352 秒**。上一次在硬件加速的客户机上记的是 42 秒 / 8 秒，差距来自纯软件模拟 |
 | 网页 | `/` → 200，HTML 里注入了 `/__toolbar.js`；`/api/public/health?failIfDatabaseUnavailable=true` → `{"status":"OK","version":"3.172.0"}` |
-| ① 注册 / 登录 / 建项目 / 拿密钥 | `signup` → 200 `{"message":"User created"}`；`login` → 200（NextAuth session 里有 user id）；`organizations.create` → `role: OWNER`；`projects.create` → 项目 id；`projectApiKeys.create` → `pk-lf-3c833451-…` / `sk-lf-40ab8d61-…`（42 字符） |
-| ② 上报调用链并查得到 | `/api/public/ingestion` → **207**，`successes` 2 条（trace + generation）；`/api/public/traces` 第 2 次轮询命中（每 3 秒一次），返回里 `input:你好 / output:世界 / tags:[dopame]` |
-| ③ 提示词两个版本 | `POST /api/public/v2/prompts` 两次 → 201，`version:1` 与 `version:2`；`?version=1` 取回 v1 原文，不带版本参数取回 v2 |
-| ④ 数据集 + 打分 | `POST /api/public/v2/datasets` → 200（`dopame-dataset`）；`POST /api/public/dataset-items` → 200；`POST /api/public/scores` → 200；`GET /api/public/scores?name=quality` 命中 `value:0.9, traceId:e2e-trace-171642`；`GET /api/public/dataset-items?datasetName=dopame-dataset` 命中 1 条 |
-| 打包 | `node scripts/build.mjs` → `runtime/` 2286 MB；`acdev build` 首次 529 秒（几乎全花在搬 runtime），之后增量 1 秒 |
+| ① 注册 / 登录 / 建项目 / 拿密钥 | `signup` → 200 `{"message":"User created"}`（第二次跑是 "已存在，直接用"）；`login` → 200（NextAuth session 里有 user id）；`organizations.create` → OWNER；`projects.create` → 项目 id；`projectApiKeys.create` → `pk-lf-92a336c3-…` / `sk-lf-…`（42 字符） |
+| ② 上报调用链并查得到 | `/api/public/ingestion` → **207**（trace + generation 两条）；`/api/public/traces` 第 2 次轮询命中，返回里 `input:你好 / output:世界 / tags:[dopame]` |
+| ③ 提示词两个版本 | `POST /api/public/v2/prompts` 两次 → 201，`version:1` 与 `version:2`；`?version=1` 取回 v1 原文，不带版本参数取回 v2（"不超过三句"） |
+| ④ 数据集 + 打分 | `POST /api/public/v2/datasets` → 200；`POST /api/public/dataset-items` → 200；`POST /api/public/scores` → 200；`GET /api/public/scores?name=quality` **第 2 次轮询**命中 `value:0.9`；`GET /api/public/dataset-items?datasetName=dopame-dataset` 命中 1 条 |
+| 进程守护 | `kill -9` 掉网页进程 → 日志出现 `[守护] Langfuse 网页 意外退出（退出码 null）…`，后端自动重启，`/` 从 502 回到 **200**，窗口不用重开 |
+| 重复验证（数据不丢） | 同一个 `/tmp/lfdata` 停掉再起、再跑一遍 `e2e-all.sh`：**22 项全 PASS、0 FAIL**，老账号、老项目、老 trace 都还在 |
+| 打包 | `node scripts/build.mjs` → `runtime/` 2179 MB；`acdev build` 本轮增量 **380 秒**（时间几乎全花在把 2.1 GB 的 runtime 搬进 `.acde/`，首次 529 秒）；`acdev check --platform linux` 通过 |
+
+### 本轮（2026-12-07）补了什么
+
+- **进程守护**：网页 / worker 半路退出自动重启（最多 3 次，退避 1.5 / 3 / 4.5 秒），连退才置 `error`。
+- **测试上报页会等入库**：`207` 之后继续轮询 `/api/public/traces/<id>`，确认能查到才说"已经入库"。
+- **`scripts/dev/e2e-all.sh` 改成可判定**：22 项检查逐条 PASS/FAIL，全是轮询而不是睡固定秒数
+  （慢机器上"还没写完"不再被当成"功能坏了"），全过退出码 0。
+- **构建脚本的 MinIO 解包修复**：bottle 里的 `minio` 是只读的 0555，`fixInterpreter()` 写回前先放开写权限。
+- **`THIRD-PARTY-NOTICES.md`**：随包六个程序 + 两个工具链的版本、许可证、来源，以及 MinIO 的 AGPL 说明。
 
 ### 在客户机里实测出来的几个坑（都已修）
 
@@ -176,11 +204,14 @@ QEMU 11.1 + WHPX）。这一步是必须的：随包的全是 **Linux x86_64** �
 
 ## 已知问题
 
-- **包很大**（`runtime/` 约 2.2 GB）：worker 的 `node_modules` 903 MB、ClickHouse 单文件 487 MB、
+- **包很大**（`runtime/` 约 2.1 GB）：worker 的 `node_modules` 903 MB、ClickHouse 单文件 487 MB、
   Langfuse 的 web 产物 442 MB、MinIO 110 MB、Node 运行时 129 MB、Prisma CLI 118 MB。这是"四个服务 +
-  网页 + worker 都随包"的直接代价，`acdev build` 会据此打一条 `backend is 2286 MB` 的警告。
-- **首次启动 40 秒–1 分钟**（`initdb` + 391 份 Postgres 迁移 + 34 份 ClickHouse 迁移），期间窗口显示进度；
-  之后启动是秒级（实测 42 秒 / 8 秒）。
+  网页 + worker 都随包"的直接代价，`acdev build` 会据此打一条 `backend is 2179 MB` 的警告。
+- **首次启动耗时看客户机有没有硬件加速**：硬件加速约 40 秒–1 分钟，之后是秒级；
+  纯软件模拟（TCG）实测 396 秒 / 352 秒。期间窗口一直在显示进度，不是卡死。
+- **在 Windows 上构建会把执行位弄丢**：交付物应当在 Linux（CI）上构建；万一拿 Windows 上的
+  `.acde/` 去装，后端启动时会 `chmod` 补齐（`src/lib/exec.ts`），但如果连"用来起后端的 musl 加载器"
+  都没有执行位，它自己就跑不起来——开发用的推包脚本因此要手工 `chmod 755` 一遍。
 - **MinIO 只能从 Homebrew 的 bottle 取**：MinIO 从 2026 年起只发商业版（AIStor），`dl.min.io` 上的社区版
   二进制全部 410，而 AIStor 不带 license 会拒绝所有 S3 请求（实测 `403 AccessDenied. No license is installed`）。
   构建脚本因此取 Homebrew 的社区版 bottle：地址写死成 ghcr 上按内容哈希的 blob（`scripts/build.mjs` 的
@@ -195,6 +226,7 @@ QEMU 11.1 + WHPX）。这一步是必须的：随包的全是 **Linux x86_64** �
   `next.config.mjs` 的 CSP 在**构建时**就固定了允许的 connect-src，里面没有这个端口，
   所以"在 Dataset 里挂图片/音频"这类浏览器直传会被拦；trace / span / score / prompt / dataset
   这些核心功能不走这条路径。
-- **没有 e2e 测试**：`acdev test` 需要能跑起这四个服务，只有 Dopame OS 上才成立；本仓库没有带
-  客户机里的自动化用例，验证靠上面那张表和手工步骤。
+- **没有 `acdev test` 形态的 e2e**：`acdev test` 要在 acdev 运行时里跑起这四个服务，只有 Dopame OS
+  上才成立，而客户机这边的 acdev 通道没走通（见上一条）。仓库里带的是客户机里实测过的
+  `scripts/dev/e2e-all.sh`：逐项 PASS/FAIL、退出码可判定，验收现场可以直接当自检脚本用。
 - 上游 `ee/`（企业版）目录不在产物里被启用，相关界面按未授权处理。
