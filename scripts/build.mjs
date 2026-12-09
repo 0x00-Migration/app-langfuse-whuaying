@@ -438,6 +438,32 @@ function cleanDist() {
   if (existsSync(DIST)) clearDir(DIST);
 }
 
+// 动态库按 soname 找（libpq.so.5），包里给的是实体文件（libpq.so.5.17）。src/lib/exec.ts 的
+// ensureSonameLinks 会在启动时补，但装好的包在 Dopame OS 上是只读挂载，运行期建不出来，
+// initdb 就会以 127 退出（找不到 libpq.so.5）。所以在构建时就把 soname 复制出来，随包带走。
+const SONAME = /^(lib.+\.so)\.(\d+)(\.\d+.*)?$/;
+
+function materializeSonames() {
+  for (const dir of [
+    join(RUNTIME, 'pg', 'lib'),
+    join(RUNTIME, 'redis', 'lib'),
+    join(RUNTIME, 'node', 'lib'),
+    join(RUNTIME, 'prisma', 'node_modules', '@prisma', 'engines'),
+  ]) {
+    if (!existsSync(dir)) continue;
+    for (const entry of readdirSync(dir)) {
+      const match = SONAME.exec(entry);
+      if (!match) continue;
+      const soname = `${match[1]}.${match[2]}`;
+      if (soname === entry || existsSync(join(dir, soname))) continue;
+      if (!statSync(join(dir, entry)).isFile()) continue;
+      copyFileSync(join(dir, entry), join(dir, soname));
+      console.log(`   soname: ${soname}`);
+    }
+  }
+  if (!existsSync(join(RUNTIME, 'pg', 'lib', 'libpq.so.5'))) throw new Error('runtime/pg/lib 里没有 libpq.so.5');
+}
+
 // ---------------------------------------------------------------- 主流程
 
 async function main() {
@@ -457,6 +483,7 @@ async function main() {
   }
 
   await assembleUpstream();
+  materializeSonames();
   cleanDist();
 
   head('完成');
