@@ -193,6 +193,10 @@ Langfuse 本体是 Radix UI，按钮、输入框、列表项都有可读名字�
 验证环境：`acdev 1.2.3-ces.2` + Dopame OS 客户机（`Dopame 7.3.5-1-ackernel`，x86_64，4 核 / 8 GB）。
 这一步是必须的：随包的全是 **Linux x86_64** 程序，Windows 开发机上只能构建、不能运行。
 
+2026-12-10：主办方把 `ces-adapt` 合进了这个仓库，CI 改用 **`acdev 1.2.3-ces.7`**（CES 分发源
+`https://dl.0x00.community/ces/acdev`）。同一份代码在 ces.7 上从零 `acdev check` / `acdev build` 通过，
+包完整性断言也过（见 CI）；本机客户机里的功能验证是用 ces.2 打的包做的，两个 CLI 的产物没有逐字节比对过。
+
 本轮（2026-12-07）复核用的是 QEMU 11.1 **纯软件模拟（TCG）**：这台开发机的 WHPX 拿不到 AVX2，
 `acdev vm start` 直接拒绝，所以延续了手工起 QEMU + 串口/QGA 登录客户机的做法。代价是 CPU 密集的
 操作慢 5–10 倍，所以下表的启动耗时按环境分开写，别把它当成应用自身的性能。
