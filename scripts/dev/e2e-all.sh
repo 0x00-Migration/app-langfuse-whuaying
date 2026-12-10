@@ -170,6 +170,19 @@ wait_for "按名字查到打分（值 0.9）" "$WORK/scores.json" '"value":0.9' 
 wait_for "数据集里查到这条 item" "$WORK/dsitems.json" '今天天气怎么样' \
   -u "$PK:$SK" "$BASE/api/public/dataset-items?datasetName=dopame-dataset&limit=5"
 
+# ---------------------------------------------------------------- 5. 诊断包（应用自己给的入口）
+echo "== 5. 诊断包"
+DIAG_CODE=$(http "$WORK/diag.json" "$BASE/__diagnostics")
+check_eq "诊断包能下载（200）" "$DIAG_CODE" 200
+check_has "诊断包里有当时的阶段" "$WORK/diag.json" '"stage"'
+check_has "诊断包里的密钥是打码的" "$WORK/diag.json" '已隐藏'
+check_has "诊断包里有各服务的日志尾巴" "$WORK/diag.json" '"postgres"'
+if grep -q '"nextAuthSecret": "[0-9a-f]\{64\}"' "$WORK/diag.json"; then
+  fail "诊断包把密钥原文带出来了"
+else
+  pass "诊断包里没有密钥原文"
+fi
+
 # ---------------------------------------------------------------- 汇总
 echo
 if [ "$FAILED" -eq 0 ]; then

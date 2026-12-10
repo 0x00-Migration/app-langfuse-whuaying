@@ -27,6 +27,7 @@ export const toolbarScript = `(() => {
       '<span class="tag">DOPAME</span>',
       '<a href="/__test" title="应用自带的测试上报页">测试上报</a>',
       '<a href="/__logs" title="随包服务的启动日志">日志</a>',
+      '<a href="/__diagnostics" title="下载诊断信息（密钥已打码）">诊断</a>',
       '</div>'
     ].join('');
     document.body.appendChild(host);

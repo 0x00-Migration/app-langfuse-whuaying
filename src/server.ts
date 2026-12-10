@@ -407,6 +407,7 @@ const tailLogs = (): string => {
     parts.push(`===== ${name} =====`, keep.join('\n').trimEnd());
   }
   parts.push('===== 启动过程 =====', status.log.join('\n'));
+  parts.push('===== 想拿一份带配置和状态的排障文件：/__diagnostics =====');
   return parts.join('\n\n');
 };
 
@@ -420,6 +421,41 @@ const healthPayload = () => ({
   runtime: RUNTIME,
   log: status.log.slice(-40),
 });
+
+// 排障用：把"能说给人听"的东西一次拿走——当时的状态、端口、每个服务日志的尾巴、
+// 配置里的密钥全部打码（只留名字和长度）。用户点状态页上的「下载诊断信息」拿到的就是这个，
+// 支持的人不用再让人翻应用数据目录。
+const diagnostics = () => {
+  const tail: Record<string, string[]> = {};
+  for (const name of ['web', 'worker', 'migrate', 'postgres', 'clickhouse', 'redis', 'minio']) {
+    const file = logs.file(name);
+    if (!existsSync(file)) continue;
+    try {
+      tail[name] = readFileSync(file, 'utf8').split('\n').slice(-120);
+    } catch (error) {
+      tail[name] = [`读不动这个日志：${error instanceof Error ? error.message : String(error)}`];
+    }
+  }
+
+  let config: Record<string, string> = {};
+  try {
+    const secrets = loadSecrets();
+    for (const [key, value] of Object.entries(secrets)) {
+      // minioUser 不是秘密；其余一律只留长度，够判断"有没有变过"
+      config[key] = key === 'minioUser' ? value : `*** 已隐藏（${String(value).length} 字符）`;
+    }
+  } catch {
+    config = { error: 'config.json 读不动' };
+  }
+
+  return {
+    generatedAt: new Date().toISOString(),
+    app: { id: 'langfuse', entry: '/', acde: process.env.ACDE_VERSION ?? null, node: process.version },
+    health: healthPayload(),
+    config,
+    logs: tail,
+  };
+};
 
 const handler = async (request: Request): Promise<Response> => {
   const url = new URL(request.url);
@@ -441,6 +477,15 @@ const handler = async (request: Request): Promise<Response> => {
   }
   if (path === '/__logs') {
     return textPage(tailLogs());
+  }
+  if (path === '/__diagnostics') {
+    return new Response(JSON.stringify(diagnostics(), null, 2), {
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        'content-disposition': 'attachment; filename="langfuse-diagnostics.json"',
+        'cache-control': 'no-store',
+      },
+    });
   }
   if (path.startsWith('/__')) {
     return textPage('没有这个入口', 404);
