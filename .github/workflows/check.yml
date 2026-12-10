@@ -74,6 +74,31 @@ jobs:
           fi
       - run: acdev check --platform linux
       - run: acdev build
+
+      # 区块级断言：这个应用少了任何一个随包程序都起不来（缺 minio 时启动就卡在拉起服务），
+      # 而 acdev build 只会打一条"backend 很大"的提示，不会检查内容。以前靠人肉看目录，
+      # 2026-12-10 真的发生过一次增量构建后 runtime/minio 不见了、直到推包进客户机才发现。
+      - name: 确认包里六个随包程序都在
+        run: |
+          missing=0
+          for f in \
+            .acde/backend/runtime/pg/bin/postgres \
+            .acde/backend/runtime/clickhouse/clickhouse \
+            .acde/backend/runtime/minio/minio \
+            .acde/backend/runtime/redis/redis-server \
+            .acde/backend/runtime/node/bin/node \
+            .acde/backend/runtime/app/web/server.js \
+            .acde/backend/runtime/worker/dist/index.js
+          do
+            if [ -x "$f" ] || [ -f "$f" ]; then
+              echo "ok  $f"
+            else
+              echo "::error::包里缺 $f（这个应用少了它起不来）"
+              missing=1
+            fi
+          done
+          exit $missing
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-${{ github.sha }}

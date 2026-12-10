@@ -270,7 +270,9 @@ async function boot(): Promise<void> {
       );
       if (response.status >= 500) throw new Error(`HTTP ${response.status}`);
     },
-    180_000,
+    // 默认 180 秒：硬件加速的机器上网页十秒级就起来，这个余量是给"四个服务刚灌完库就抢 CPU"的。
+    // 只有在纯软件模拟（TCG）那种慢十倍的机器上才需要放宽，用环境变量临时顶一下，不改默认。
+    Number(process.env.ACDE_WEB_READY_MS || 180_000),
   );
   logs.say('  网页已响应');
 

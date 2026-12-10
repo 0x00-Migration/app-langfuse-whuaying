@@ -141,13 +141,41 @@ acdev install              # 装进 Dopame OS
 
 ## 总管
 
-- **总管能调用**：`acde.config.jsonc` 里声明了三条 `actions`，处理函数在 `src/pages/toolbar.ts`
-  里注册（注入到每个页面，用 Langfuse 自己的公开接口干活）：
-  - `get_status`：读 `/__health`，返回 `state`（starting/ready/error）、当前阶段、四个服务与网页的端口
-  - `report_trace`：按给的 Key 上报一条 trace + generation，可选带一个数值评分，返回 trace id
-  - `open_test_page`：在窗口里打开测试上报页
-- **总管能操作**：测试上报页是原生表单（`label` 关联、`button`、`select`、`role="status"` 的结果区）；
-  Langfuse 本体是 Radix UI，按钮 / 输入框 / 列表都有可读名字与 role。
+### 总管能调用：动作 → 核心任务 → 测试数据 → 预期结果
+
+三条动作声明在 `acde.config.jsonc` 的 `actions`，处理函数在 `src/pages/toolbar.ts` 注册
+（随 `/__toolbar.js` 注入每个页面，用的是 Langfuse 自己的公开接口，和 SDK 同一条路）。
+
+| 动作 | 对应哪项核心任务 | 测试数据 | 预期结果 | 删改数据 |
+| --- | --- | --- | --- | --- |
+| `get_status` | 启动可见性（上面四条功能的前置：判断能不能开始操作） | 无参数 | `{"state":"ready","stage":"…","ports":{"postgres":…,"clickhouse":…,"redis":…,"minio":…,"web":…},"error":null}`。还在装库时 `state:"starting"`；起不来时 `state:"error"` 且 `error` 是原文 | 只读 |
+| `report_trace` | ② 上报一条调用链，并在界面里出现 | `{"publicKey":"pk-lf-…","secretKey":"sk-lf-…","name":"agent-smoke","input":"你好","output":"世界","score":0.9}` | 返回 `{"traceId":"<uuid>","httpStatus":207,"response":"…"}`；用这个 id 请求 `/api/public/traces/<traceId>` 能查到 `name: agent-smoke`、`input: 你好`。带 `score` 时 `/api/public/scores?name=agent-score` 多一条 `value: 0.9` | 只新增 trace / score，不改已有数据 |
+| `open_test_page` | ② 的前台入口（人点的那条路） | 无参数 | 窗口跳到 `/__test`，出现「测试上报」表单（Public key / Secret key / 名字 / 输入 / 输出 / 模型 / 附带的评分 / 上报一条调用链） | 不写数据 |
+
+`get_status` 是 `readOnly: true`；另外两条会写数据，`report_trace` 只往上加，不删不改。
+
+**这两条写动作是怎么验的**：`report_trace` 内部发的就是 `POST /api/public/ingestion`（207）和
+`POST /api/public/scores`，这条路径在客户机里由 `scripts/dev/e2e-all.sh` 用同样的参数跑过
+（见「验证记录」第 ② ④ 行，返回的 trace 能在 `/api/public/traces` 查到）。
+唯一没在 Dopame OS 之外跑过的部分是 `acde:actions` 的注册与调用本身——它依赖 acdev 的
+app 运行时，只能在装好的应用里由总管触发，开发机侧的 QEMU 客户机没有那条通道。
+
+### 总管能操作：控件名字与操作路径
+
+测试上报页（`/__test`）是手写原生表单，每个输入框都有 `label` 关联，读屏/语义树里拿到的就是
+label 文本：
+
+| 页面 | 控件（语义树里的名字） | 怎么用 |
+| --- | --- | --- |
+| `/__test` | 文本框 `Public key`、`Secret key` | 填入项目密钥（`Settings → Project → API Keys`） |
+| `/__test` | 文本框 `名字`（默认 `acde-smoke-test`）、`输入`、`输出`、`模型`（默认 `gpt-4o-mini`） | 不改也能直接上报 |
+| `/__test` | 下拉框 `附带的评分`（`不评分` / `1（好）` / `0.5` / `0（差）`） | 选一项就多打一个分 |
+| `/__test` | 按钮 `上报一条调用链` | 点了之后结果区（`role="status"`）先显示「HTTP 207 · 已上报，正在等它入库…」，入库后变「…并且已经入库」 |
+| `/__test` | 按钮 `清空密钥`、链接 `← 回到 Langfuse` | 清本机存的 Key / 回主界面 |
+| 任意页 | 右下角按钮 `测试上报`、`状态` | 打开测试页 / 打开运行状态页 |
+
+Langfuse 本体是 Radix UI，按钮、输入框、列表项都有可读名字与 role；主路径是
+`Sign up` → `Create organization` → `Create project` → 左侧 `Settings` / `Tracing` / `Prompts` / `Datasets`。
 
 ## AI 工具
 
@@ -181,7 +209,28 @@ acdev install              # 装进 Dopame OS
 | ④ 数据集 + 打分 | `POST /api/public/v2/datasets` → 200；`POST /api/public/dataset-items` → 200；`POST /api/public/scores` → 200；`GET /api/public/scores?name=quality` **第 2 次轮询**命中 `value:0.9`；`GET /api/public/dataset-items?datasetName=dopame-dataset` 命中 1 条 |
 | 进程守护 | `kill -9` 掉网页进程 → 日志出现 `[守护] Langfuse 网页 意外退出（退出码 null）…`，后端自动重启，`/` 从 502 回到 **200**，窗口不用重开 |
 | 重复验证（数据不丢） | 同一个 `/tmp/lfdata` 停掉再起、再跑一遍 `e2e-all.sh`：**22 项全 PASS、0 FAIL**，老账号、老项目、老 trace 都还在 |
-| 打包 | `node scripts/build.mjs` → `runtime/` 2179 MB；`acdev build` 本轮增量 **380 秒**（时间几乎全花在把 2.1 GB 的 runtime 搬进 `.acde/`，首次 529 秒）；`acdev check --platform linux` 通过 |
+| 打包 | `node scripts/build.mjs` → `runtime/` **2286 MB**；`acdev build` 本轮增量 **319 秒**（时间几乎全花在把 2.3 GB 的 runtime 搬进 `.acde/`，首次 529 秒）；`acdev check --platform linux` 通过 |
+
+### 4 GiB 内存上限下的实测（2026-12-10）
+
+官方评测镜像是 `acdes-app-memory-4g`，应用的整棵进程树要活在 **4 GiB** 里。这一条以前没验过，
+所以在本机客户机上用 cgroup v2 把限额压到 4 GiB（`memory.max=4294967296`、`memory.swap.max=0`、
+`memory.oom.group=1`），进程树整个挂在里面重跑了一遍：
+
+| 检查 | 结果（QEMU TCG，4 GiB 上限） |
+| --- | --- |
+| 全新数据目录首次启动 | **420 秒**到 `ready`（8 GB 下是 396 秒，都在纯软件模拟的噪声里）；期间无重启、无降级 |
+| 启动阶段内存峰值 | **1.39 GiB**（`memory.peak` = 1,453,273,088 B），离 4 GiB 上限还有 2.6 GiB |
+| 四条核心功能 + 打分 + 数据集 | `e2e-all.sh` **22 项全 PASS、0 FAIL**（trace `e2e-trace-214415`，pk `pk-lf-e0a0d910-…`） |
+| 跑完 e2e 的内存峰值 | **2.03 GiB**（2,179,227,648 B）——ClickHouse 查询 + 网页渲染都算在里面的最坏值 |
+| OOM | `memory.events` 里 `oom 0`、`oom_kill 0`、`max 0`，全程没有一次撞上限 |
+
+结论：**四个服务 + 网页 + worker 在 4 GiB 里跑得下，而且还有一半余量**。清单里因此没有写 `heapMb`
+（不写＝默认 1 GiB 堆、沙箱上限 4 GiB，正是评测环境给的那个数）。
+
+纯软件模拟的客户机上 worker 会打一串 `ioredis ... Socket timeout ... 30000ms`（CPU 被迁移和
+ClickHouse 抢走，Redis 回包超过 30 秒），任务会自己重试，e2e 仍然全过；这不是内存上限引起的，
+硬件加速的客户机上没有出现。
 
 ### 本轮（2026-12-07）补了什么
 
@@ -214,15 +263,30 @@ acdev install              # 装进 Dopame OS
    `LIBARCHIVE.symlinktype` 扩展头，客户机的 GNU tar 不认，pnpm 那几千个链接整片消失
    （`Cannot find module '@next/env'`）。开发用的推包脚本因此改用 GNU tar —— 这一条只影响
    `scripts/dev/` 下的验证工具，不影响交付物。
+7. **MinIO 必须是社区版那个 bottle**（2026-12-10 踩到）：为了绕过 ghcr 的慢下载，曾经拿一个旧包里
+   265 MB 的 `minio` 顶上，结果它建桶时回 `403 AccessDenied: No license is installed ...
+   'mc license update'`——那是要授权的商业版。现在随包的是 Homebrew bottle 里 **107 MB** 的社区版
+   （`RELEASE.2025-10-15T17-29-55Z`），`minio --version` 正常、建桶正常。CI 里加了一步"六个随包
+   程序都在不在"，就是为了让这种东西在打包阶段而不是验收现场暴露。
+
+### 本轮（2026-12-10）补了什么
+
+- **README 里补上「动作 → 核心任务 → 测试数据 → 预期结果」**（见「总管」一节），以及测试上报页的
+  控件名字与操作路径。
+- **CI 增加包完整性断言**：`acdev build` 之后逐个检查 PostgreSQL / ClickHouse / MinIO / Redis /
+  Node / web 的 `server.js` / worker 的 `dist/index.js` 在不在，缺一个就 `::error::` 失败退出。
+- **网页就绪等待可配置**：默认仍是 180 秒，慢十倍的纯软件模拟机器上可以用 `ACDE_WEB_READY_MS`
+  临时放宽（本次 4 GiB 实测用到）。默认行为没变。
+- **4 GiB 上限实测**：见上面那张表。
 
 
 ## 已知问题
 
-- **包很大**（`runtime/` 约 2.1 GB）：worker 的 `node_modules` 903 MB、ClickHouse 单文件 487 MB、
-  Langfuse 的 web 产物 442 MB、MinIO 110 MB、Node 运行时 129 MB、Prisma CLI 118 MB。这是"四个服务 +
-  网页 + worker 都随包"的直接代价，`acdev build` 会据此打一条 `backend is 2179 MB` 的警告。
+- **包很大**（`runtime/` 约 2.3 GB = 2286 MB）：worker 的 `node_modules` 903 MB、ClickHouse 单文件 487 MB、
+  Langfuse 的 web 产物 442 MB、MinIO 107 MB、Node 运行时 129 MB、Prisma CLI 118 MB。这是"四个服务 +
+  网页 + worker 都随包"的直接代价，`acdev build` 会据此打一条 `backend is 2286 MB` 的警告。
 - **首次启动耗时看客户机有没有硬件加速**：硬件加速约 40 秒–1 分钟，之后是秒级；
-  纯软件模拟（TCG）实测 396 秒 / 352 秒。期间窗口一直在显示进度，不是卡死。
+  纯软件模拟（TCG）实测 396 秒 / 352 秒，压在 4 GiB 上限里是 420 秒。期间窗口一直在显示进度，不是卡死。
 - **在 Windows 上构建会把执行位弄丢**：交付物应当在 Linux（CI）上构建；万一拿 Windows 上的
   `.acde/` 去装，后端启动时会 `chmod` 补齐（`src/lib/exec.ts`），但如果连"用来起后端的 musl 加载器"
   都没有执行位，它自己就跑不起来——开发用的推包脚本因此要手工 `chmod 755` 一遍。
